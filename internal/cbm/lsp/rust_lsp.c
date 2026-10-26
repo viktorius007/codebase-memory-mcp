@@ -11165,6 +11165,38 @@ static const char *rust_use_path_macro_text(RustLSPContext *ctx, const char *raw
     return exported ? exported : reexported;
 }
 
+/* The macro_rules! item that a file-level `use super::*;` brings in as
+ * `name`: the parent module file's own `use` of that name, resolved as that
+ * file reads it. Another glob of this file binding the name to a different
+ * item would make the invocation ambiguous (E0659), so the parent's binding
+ * is the one the call site sees. */
+static const char *rust_super_glob_macro_text(RustLSPContext *ctx, const char *name,
+                                              const char **crate_path) {
+    bool super_glob = false;
+    for (int g = 0; g < ctx->file_glob_count && g < ctx->glob_count; g++)
+        super_glob |= ctx->glob_raw_paths[g] && strcmp(ctx->glob_raw_paths[g], "super") == 0;
+    const char *parent = super_glob && ctx->imports->lookup ? rust_super_module_qn(ctx) : NULL;
+    if (!parent)
+        return NULL;
+    static const char *const files[] = {"", ".mod", ".lib", ".main"};
+    const char *found = NULL;
+    for (size_t k = 0; k < sizeof(files) / sizeof(files[0]); k++) {
+        const char *file = cbm_arena_sprintf(ctx->arena, "%s%s", parent, files[k]);
+        const char *raw = file ? ctx->imports->lookup(ctx->imports->ctx, file, name) : NULL;
+        if (!raw || !strstr(raw, "::"))
+            continue;
+        bool relative = strncmp(raw, "crate::", 7) == 0 || strncmp(raw, "self::", 6) == 0 ||
+                        strncmp(raw, "super::", 7) == 0;
+        const char *resolved = relative ? rust_resolve_path_in_module(ctx, file, raw, NULL) : NULL;
+        const char *text =
+            rust_use_path_macro_text(ctx, raw, resolved, strrchr(raw, ':') + 1, crate_path);
+        if (text && found && strcmp(text, found) != 0)
+            return NULL;
+        found = text ? text : found;
+    }
+    return found;
+}
+
 /* The macro_rules! item an invocation of `macro_name` names through path
  * scope: the written path, or the innermost `use` binding its single
  * segment. */
@@ -11190,7 +11222,7 @@ static const char *rust_path_scoped_macro_text(RustLSPContext *ctx, const char *
         return rust_use_path_macro_text(ctx, raw, ctx->use_module_paths[i],
                                         leaf ? leaf + 1 : raw, crate_path);
     }
-    return NULL;
+    return rust_super_glob_macro_text(ctx, macro_name, crate_path);
 }
 
 /* The definition an invocation of `macro_name` expands: the file's own

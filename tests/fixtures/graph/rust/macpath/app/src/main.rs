@@ -2,6 +2,7 @@
 use chk::{check, check_both, check_eq};
 
 mod emit;
+mod globp;
 mod helpers;
 mod user;
 
@@ -33,4 +34,5 @@ fn main() {
     user::run();
     user::shadowed();
     user::reexported_first();
+    globp::child::run();
 }
