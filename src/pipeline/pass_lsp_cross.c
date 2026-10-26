@@ -2005,8 +2005,9 @@ typedef struct {
     const cbm_pipeline_ctx_t *ctx;
     const char *project_name;
     CBMArena arena;
-    CBMHashTable *facts;   /* owner Module QN -> PXCPythonModuleFacts */
-    CBMHashTable *members; /* "<module QN>\n<name>" -> PXCPythonMemberVerdict */
+    CBMHashTable *facts;      /* owner Module QN -> PXCPythonModuleFacts */
+    CBMHashTable *members;    /* "<module QN>\n<name>" -> PXCPythonMemberVerdict */
+    const CBMFileResult *own; /* the file whose own map is replayed, or NULL */
 } PXCPythonResolver;
 
 static bool pxc_python_resolver_ready(PXCPythonResolver *pr) {
@@ -2892,6 +2893,26 @@ static bool pxc_python_bound_before(const CBMPyNamespaceFacts *facts, int end, c
     return false;
 }
 
+/* Whether `name`'s own node is a module Variable and the file `result`
+ * never calls `name` itself. A Variable stands for the module global, so a
+ * read or write of the name after an unmodelled rebinding (a loop,
+ * `with ... as`, walrus, tuple or `global` write) still reads or writes that
+ * global. A call through the name is the one use that would publish a
+ * definition the Variable does not stand for (`global CONSTANT; def
+ * CONSTANT(): ...; CONSTANT()`), so a called name keeps its block. */
+static bool pxc_python_variable_kept(const cbm_pipeline_ctx_t *ctx, const char *module_qn,
+                                     const CBMFileResult *result, const char *name) {
+    const cbm_gbuf_node_t *node = pxc_python_own_node(ctx, module_qn, name);
+    if (!result || !node || !node->label || strcmp(node->label, "Variable") != 0)
+        return false;
+    for (int i = 0; i < result->calls.count; i++) {
+        const char *callee = result->calls.items[i].callee_name;
+        if (callee && strcmp(callee, name) == 0)
+            return false;
+    }
+    return true;
+}
+
 /* A statement that binds its name to the module's own node or leaves the
  * earlier binding (`fact`, the SHADOW of reason OWN_OR_KEPT at `index`): the
  * binding stays proven when the node is what the statement binds
@@ -2973,7 +2994,10 @@ static bool pxc_python_replay_namespace(PXCPythonResolver *pr, const char *rel_p
             /* A statement the facts do not model may rebind the name (an `if`
              * or `try` branch re-importing it, a loop or tuple target): the
              * binding an earlier statement proved (an entry, or an own
-             * definition that keeps none) no longer decides it. A name that
+             * definition that keeps none) no longer decides it, unless the
+             * own node is a module Variable the file never calls
+             * (pxc_python_variable_kept): the name still stands for that
+             * global. A name that
              * statement binds first keeps no entry, as before, except among a
              * star import's exports: there the star may replace the
              * importer's binding of it, so the entry is blocked. The any-name
@@ -2981,7 +3005,8 @@ static bool pxc_python_replay_namespace(PXCPythonResolver *pr, const char *rel_p
              * (pxc_python_final_binding). */
             if (strcmp(fact->local_name, CBM_PY_NS_ANY_NAME) != 0 &&
                 (collect_exports || pxc_python_map_find(map, fact->local_name) >= 0 ||
-                 pxc_python_bound_before(facts, i, fact->local_name)) &&
+                 (pxc_python_bound_before(facts, i, fact->local_name) &&
+                  !pxc_python_variable_kept(ctx, module_qn, pr->own, fact->local_name))) &&
                 !pxc_python_map_set(map, fact->local_name, NULL)) {
                 pxc_free_fqn(file_qn);
                 return false;
@@ -3035,7 +3060,7 @@ static int pxc_python_build_import_map(const cbm_pipeline_ctx_t *ctx, const char
     }
     pxc_python_repair_module_attribute_imports(rel_path, result);
     char *module_qn = cbm_pipeline_fqn_module_dir(project_name, rel_path, false);
-    PXCPythonResolver resolver = {.ctx = ctx, .project_name = project_name};
+    PXCPythonResolver resolver = {.ctx = ctx, .project_name = project_name, .own = result};
     bool ok = module_qn && pxc_python_replay_namespace(&resolver, rel_path, module_qn,
                                                        &result->py_namespace, &map, false, 0);
     pxc_python_resolver_free(&resolver);
