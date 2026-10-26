@@ -9730,14 +9730,71 @@ static bool rust_is_interface_qn(RustLSPContext *ctx, const char *qn) {
     return type && type->is_interface;
 }
 
+/* A corpus trait's impl whose written self type and the receiver share their head and differ
+ * only where the impl names one of its own type parameters, each parameter at
+ * one position and every receiver argument a proved type. Such an impl applies
+ * exactly when that parameter's bounds hold for the receiver's argument. */
+static bool rust_impl_self_differs_in_params_only(RustLSPContext *ctx,
+                                                  const CBMRegisteredFunc *method,
+                                                  const CBMType *recv) {
+    if (!method || !recv || !method->impl_trait_qn || !method->rust_impl_type_params ||
+        !rust_qn_in_project(ctx, method->impl_trait_qn) ||
+        !rust_is_interface_qn(ctx, method->impl_trait_qn))
+        return false;
+    const CBMType *self = rust_method_impl_self(ctx, method, recv);
+    const CBMType *actual = rust_expand_type_aliases(ctx, rust_strip_references(recv), 0);
+    if (!self || !actual || self->kind != CBM_TYPE_TEMPLATE ||
+        actual->kind != CBM_TYPE_TEMPLATE ||
+        strcmp(self->data.template_type.template_name,
+               actual->data.template_type.template_name) != 0)
+        return false;
+    int count = self->data.template_type.arg_count;
+    if (count != actual->data.template_type.arg_count || count > RUST_BOUND_MAX)
+        return false;
+    const char *seen[RUST_BOUND_MAX];
+    int seen_count = 0;
+    bool differs = false;
+    for (int i = 0; i < count; i++) {
+        const CBMType *written = self->data.template_type.template_args[i];
+        const CBMType *given = actual->data.template_type.template_args[i];
+        if (rust_type_unproven(given, NULL, 0))
+            return false;
+        /* The def-type parser qualifies a bare parameter name with the impl's
+         * module; a name that is no registered type is that parameter. */
+        const char *param = NULL;
+        if (written && written->kind == CBM_TYPE_TYPE_PARAM) {
+            param = written->data.type_param.name;
+        } else if (written && written->kind == CBM_TYPE_NAMED &&
+                   !cbm_registry_lookup_type(ctx->registry,
+                                             written->data.named.qualified_name)) {
+            const char *dot = strrchr(written->data.named.qualified_name, '.');
+            param = dot ? dot + 1 : written->data.named.qualified_name;
+        }
+        if (param && rust_name_in_list(method->rust_impl_type_params, param)) {
+            for (int j = 0; j < seen_count; j++) {
+                if (strcmp(seen[j], param) == 0)
+                    return false;
+            }
+            seen[seen_count++] = param;
+            differs = true;
+            continue;
+        }
+        if (!cbm_type_equal(written, given))
+            return false;
+    }
+    return differs;
+}
+
 static const CBMRegisteredFunc *rust_method_probe_choice(
     RustLSPContext *ctx, const CBMRegisteredFunc *inherent,
     const CBMRegisteredFunc *trait_method, const CBMType *recv, const char *name,
     bool require_scope, bool *scope_filtered, const char **stop) {
     int inherent_rank = inherent ? rust_method_probe_rank(ctx, inherent, recv, NULL)
                                  : RUST_METHOD_PROBE_INAPPLICABLE;
-    int trait_rank = trait_method ? rust_method_probe_rank(ctx, trait_method, recv, NULL)
-                                  : RUST_METHOD_PROBE_INAPPLICABLE;
+    int trait_possible_rank = RUST_METHOD_PROBE_INAPPLICABLE;
+    int trait_rank = trait_method
+                         ? rust_method_probe_rank(ctx, trait_method, recv, &trait_possible_rank)
+                         : RUST_METHOD_PROBE_INAPPLICABLE;
     int reference_rank = RUST_METHOD_PROBE_INAPPLICABLE;
     int reference_uncertain_rank = RUST_METHOD_PROBE_INAPPLICABLE;
     const char *reference_uncertain_stop = NULL;
@@ -9758,6 +9815,13 @@ static const CBMRegisteredFunc *rust_method_probe_choice(
         ctx, recv, name, require_scope, recovery_module, &reference_rank,
         scope_filtered, &reference_uncertain_rank,
         &reference_uncertain_stop, stop);
+    /* The sole in-scope corpus impl of m on the receiver's type, unproved only
+     * in its parameter bounds: the call compiles, no inherent or reference
+     * candidate competes, so the bounds hold and this impl is the one called. */
+    if (trait_rank == RUST_METHOD_PROBE_UNKNOWN && trait_possible_rank >= 0 && !inherent &&
+        require_scope && !reference && reference_uncertain_rank < 0 &&
+        rust_impl_self_differs_in_params_only(ctx, trait_method, recv))
+        trait_rank = trait_possible_rank;
     int proved_rank = inherent_rank >= 0 ? inherent_rank : trait_rank;
     bool proved_inherent = inherent_rank >= 0 &&
                            (trait_rank < 0 || inherent_rank <= trait_rank);
@@ -15526,7 +15590,9 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
                         ? NULL : rust_trait_receiver_refusal(ctx, m, recv, true);
                     if (refusal && strncmp(refusal, "trait_receiver_shape", 20) == 0 &&
                         (rust_method_probe_rank(ctx, m, recv, NULL) >= 0 ||
-                         rust_method_probe_bounds_proven(ctx, m, recv, NULL)))
+                         rust_method_probe_bounds_proven(ctx, m, recv, NULL) ||
+                         (impl_count == 1 && (m->flags & CBM_FUNC_FLAG_RUST_TRAIT_IMPL) &&
+                          rust_impl_self_differs_in_params_only(ctx, m, recv))))
                         refusal = NULL;
                     if (refusal) {
                         rust_emit_trait_refusal(ctx, m, recv, refusal);

@@ -1,0 +1,1 @@
+rs-trait lane, B4 trait half (pm trait_receiver_shape): a trait method on a local of known generic corpus type, whose single corpus impl of that trait is bounded by a where-clause and lives in a child module (pm CanonicalProjectStore<A> decision_facade.rs).
