@@ -63,4 +63,16 @@ fn main() {
     let k = w
         .reach();
     let _ = (&mut s, h, k);
+    // Round 2: a reference-self impl, a blanket default and a second instantiation.
+    use competitors::{Blanket, ByMut, ByRef, Direct, Keyed};
+    let mut s2 = competitors::S2::new(competitors::Owned);
+    let t = s2
+        .take();
+    let mut s3 = competitors::S3::new(competitors::Owned);
+    let b = s3
+        .blk();
+    let mut s4 = competitors::S4::new(competitors::NoMarker);
+    let q = s4
+        .keyed();
+    let _ = (&mut s2, &mut s3, &mut s4, t, b, q);
 }

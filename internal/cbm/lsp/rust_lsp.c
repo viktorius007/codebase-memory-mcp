@@ -9730,30 +9730,62 @@ static bool rust_is_interface_qn(RustLSPContext *ctx, const char *qn) {
     return type && type->is_interface;
 }
 
-/* When an impl's bounds are unproved, the call compiling proves nothing about
- * that impl if another candidate could have supplied m: a Deref target of the
- * receiver's head (an inherent or trait m there is reached when the bounds
- * fail), or another trait the head implements that declares m (a default body
- * taken at an earlier receiver probe, which the override lookup cannot see). */
+/* When an impl's bounds are unproved, the call compiling proves this impl only
+ * when no other candidate can exist, not merely when none is found:
+ *   - exactly one trait in the registry declares m (every trait, supertraits
+ *     included, in scope or not), and it is this impl's trait;
+ *   - that trait has exactly one recorded impl in the whole corpus, counting
+ *     every instantiation and every self shape (S<..>, &S<..>, blanket impls
+ *     recorded on their parameter);
+ *   - the head has no Deref relation and no inherent m.
+ * True when any of these fails. */
 static bool rust_bounds_only_impl_has_competitor(RustLSPContext *ctx,
                                                  const CBMRegisteredFunc *method,
                                                  const CBMType *actual) {
-    const CBMRegisteredType *owner =
-        cbm_registry_lookup_type(ctx->registry, actual->data.template_type.template_name);
-    if (!owner || owner->deref_target || rust_deref_step(ctx, actual))
+    const char *head = actual->data.template_type.template_name;
+    const CBMRegisteredType *owner = cbm_registry_lookup_type(ctx->registry, head);
+    if (!owner || owner->deref_target || rust_deref_step(ctx, actual) || !method->short_name)
         return true;
-    for (int i = 0; owner->embedded_types && owner->embedded_types[i]; i++) {
-        const char *trait_qn = owner->embedded_types[i];
-        RustImplHeader header;
-        if (rust_impl_header_parse(ctx->arena, trait_qn, &header))
-            trait_qn = header.trait_qn;
-        if (!trait_qn || strncmp(trait_qn, "Bound:", 6) == 0 ||
-            rust_trait_qn_same(trait_qn, method->impl_trait_qn))
+    CBMFreeFuncIter funcs;
+    cbm_registry_all_funcs_chain(ctx->registry, &funcs);
+    for (int i; (i = cbm_free_func_iter_next(&funcs)) >= 0;) {
+        const CBMRegisteredFunc *f = &funcs.reg->funcs[i];
+        if (!f->short_name || !f->receiver_type || strcmp(f->short_name, method->short_name) != 0)
             continue;
-        if (rust_lookup_method_in_trait(ctx, trait_qn, method->short_name, true))
+        if (f->flags & CBM_FUNC_FLAG_RUST_TRAIT_IMPL) {
+            if (!f->impl_trait_qn || !rust_trait_qn_same(f->impl_trait_qn, method->impl_trait_qn))
+                return true;
+            continue;
+        }
+        if (strcmp(f->receiver_type, head) == 0)
+            return true;
+        if (rust_is_interface_qn(ctx, f->receiver_type) &&
+            !rust_trait_qn_same(f->receiver_type, method->impl_trait_qn))
             return true;
     }
-    return false;
+    int impls = 0;
+    CBMTypeShortIter types;
+    cbm_registry_all_types_chain(ctx->registry, &types);
+    for (int t; (t = cbm_type_short_iter_next(&types)) >= 0;) {
+        const CBMRegisteredType *type = &types.reg->types[t];
+        bool plain = false;
+        int headers = 0;
+        for (int j = 0; type->embedded_types && type->embedded_types[j]; j++) {
+            const char *entry = type->embedded_types[j];
+            RustImplHeader header;
+            if (rust_impl_header_parse(ctx->arena, entry, &header)) {
+                headers += rust_trait_qn_same(header.trait_qn, method->impl_trait_qn);
+            } else {
+                plain |= rust_trait_qn_same(entry, method->impl_trait_qn);
+                if (type == owner && rust_impl_trait_is_deref(entry))
+                    return true;
+            }
+        }
+        impls += headers > 0 ? headers : plain ? 1 : 0;
+        if (impls > 1)
+            return true;
+    }
+    return impls != 1;
 }
 
 /* A corpus trait's impl whose written self type and the receiver share their head and differ
