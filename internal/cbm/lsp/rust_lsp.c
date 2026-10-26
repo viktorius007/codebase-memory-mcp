@@ -9730,6 +9730,32 @@ static bool rust_is_interface_qn(RustLSPContext *ctx, const char *qn) {
     return type && type->is_interface;
 }
 
+/* When an impl's bounds are unproved, the call compiling proves nothing about
+ * that impl if another candidate could have supplied m: a Deref target of the
+ * receiver's head (an inherent or trait m there is reached when the bounds
+ * fail), or another trait the head implements that declares m (a default body
+ * taken at an earlier receiver probe, which the override lookup cannot see). */
+static bool rust_bounds_only_impl_has_competitor(RustLSPContext *ctx,
+                                                 const CBMRegisteredFunc *method,
+                                                 const CBMType *actual) {
+    const CBMRegisteredType *owner =
+        cbm_registry_lookup_type(ctx->registry, actual->data.template_type.template_name);
+    if (!owner || owner->deref_target || rust_deref_step(ctx, actual))
+        return true;
+    for (int i = 0; owner->embedded_types && owner->embedded_types[i]; i++) {
+        const char *trait_qn = owner->embedded_types[i];
+        RustImplHeader header;
+        if (rust_impl_header_parse(ctx->arena, trait_qn, &header))
+            trait_qn = header.trait_qn;
+        if (!trait_qn || strncmp(trait_qn, "Bound:", 6) == 0 ||
+            rust_trait_qn_same(trait_qn, method->impl_trait_qn))
+            continue;
+        if (rust_lookup_method_in_trait(ctx, trait_qn, method->short_name, true))
+            return true;
+    }
+    return false;
+}
+
 /* A corpus trait's impl whose written self type and the receiver share their head and differ
  * only where the impl names one of its own type parameters, each parameter at
  * one position and every receiver argument a proved type. Such an impl applies
@@ -9749,7 +9775,8 @@ static bool rust_impl_self_differs_in_params_only(RustLSPContext *ctx,
                actual->data.template_type.template_name) != 0)
         return false;
     int count = self->data.template_type.arg_count;
-    if (count != actual->data.template_type.arg_count || count > RUST_BOUND_MAX)
+    if (count != actual->data.template_type.arg_count || count > RUST_BOUND_MAX ||
+        rust_bounds_only_impl_has_competitor(ctx, method, actual))
         return false;
     const char *seen[RUST_BOUND_MAX];
     int seen_count = 0;

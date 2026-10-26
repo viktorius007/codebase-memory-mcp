@@ -1,3 +1,4 @@
+mod competitors;
 pub mod port {
     pub trait ReasonStore {
         fn create_reason(&mut self, x: u32) -> u32;
@@ -51,4 +52,15 @@ fn main() {
         .create_reason(1);
     let g = store.create_goal(r);
     println!("{}", g);
+    // A default method of another in-scope trait, reached at the &self probe, wins.
+    use competitors::{Bounded, Shared};
+    let mut s = competitors::S::new(competitors::Owned);
+    let h = s
+        .hit();
+    // The bound fails; the call compiles through Deref to Inner's inherent method.
+    use competitors::Viaderef;
+    let w = competitors::W::new(competitors::NoMarker);
+    let k = w
+        .reach();
+    let _ = (&mut s, h, k);
 }
